@@ -60,9 +60,11 @@ NOTE_CATEGORIES = frozenset(
         "BAF create cutoff",
         "ETS wider than lane",
         "KEY slash/BU resolve",
+        "KEY slash/SPOT resolve",
         "KEY not found",
         "Identity mismatch",
         "SPOT dual validity",
+        "DFT cost split",
     }
 )
 
@@ -72,6 +74,8 @@ def categorize_reason(reason: object) -> str:
     text = "" if reason is None or (isinstance(reason, float) and pd.isna(reason)) else str(reason)
     lower = text.lower()
 
+    if "spot sibling" in lower or "spot↔contract" in lower or "spot/contract" in lower:
+        return "KEY slash/SPOT resolve"
     if "resolved via slash-combined" in lower or "resolved via non-bu sibling" in lower:
         return "KEY slash/BU resolve"
     if lower.strip() == "key not found" or lower.startswith("key not found"):
@@ -106,6 +110,8 @@ def categorize_reason(reason: object) -> str:
         return "ETS wider than lane"
     if "spot price preferred" in lower:
         return "SPOT dual validity"
+    if "dft cost split" in lower or "dft baf lane" in lower:
+        return "DFT cost split"
     if "potential cost column" in lower and "not creating new columns" in lower:
         return "DFT validity"
     if "dft " in lower and "validity does not match" in lower:

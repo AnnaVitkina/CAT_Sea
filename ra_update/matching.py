@@ -12,6 +12,14 @@ from .ra_model import RaLane, RateCardWorkbook
 # Insert _BU after the OC_* service token: ...-OC_CNTR_CY-CY-GB... → ...-OC_CNTR_CY-CY_BU-GB...
 _BU_INSERT_RE = re.compile(r"(OC_[A-Z0-9]+_[A-Z0-9]+-[A-Z0-9]+)-", re.IGNORECASE)
 
+# SPOT service token ↔ contract service token embedded in KEY / SERVICE__C
+# Longer contract tokens first when converting contract → SPOT.
+_SPOT_CONTRACT_PAIRS: tuple[tuple[str, str], ...] = (
+    ("OC_CNTR_SPOT", "OC_CNTR_CY-CY"),
+    ("OC_RRBB_SPOT", "OC_RRBB"),
+    ("OC_LOLO_SPOT", "OC_LOLO"),
+)
+
 
 def non_bu_key(key: str) -> str:
     """ONEY-...-CY-CY_BU-GBSOU-... → ONEY-...-CY-CY-GBSOU-..."""
@@ -37,29 +45,120 @@ def service_without_bu(service_c: str) -> str:
     return s.replace("_BU", "")
 
 
+def _replace_service_token(key: str, old: str, new: str) -> str | None:
+    """Replace one OC_* service token in a KEY; None if token not found."""
+    k = (key or "").strip()
+    if not k:
+        return None
+    upper = k.upper()
+    token = old.upper()
+    idx = upper.find(token)
+    if idx < 0:
+        return None
+    end = idx + len(token)
+    # Require token boundaries at start/- and end/- (avoid partial hits)
+    left_ok = idx == 0 or k[idx - 1] == "-"
+    right_ok = end == len(k) or k[end] in "-/"
+    if not left_ok or not right_ok:
+        return None
+    return k[:idx] + new + k[end:]
+
+
+def non_spot_key(key: str) -> str | None:
+    """
+    SPOT KEY → contract sibling.
+    WLWH-OC_RRBB_SPOT-USGLS-ZADUR → WLWH-OC_RRBB-USGLS-ZADUR
+    """
+    k = (key or "").strip()
+    if not k:
+        return None
+    for spot, contract in _SPOT_CONTRACT_PAIRS:
+        hit = _replace_service_token(k, spot, contract)
+        if hit is not None:
+            return hit
+    return None
+
+
+def spot_key(key: str) -> str | None:
+    """
+    Contract KEY → SPOT sibling (BU stripped first so CY-CY_BU → OC_CNTR_SPOT).
+    WLWH-OC_RRBB-USGLS-ZADUR → WLWH-OC_RRBB_SPOT-USGLS-ZADUR
+    """
+    k = (key or "").strip()
+    if not k:
+        return None
+    if non_spot_key(k) is not None:
+        return None
+    base = non_bu_key(k) if "_BU-" in k else k
+    for spot, contract in sorted(
+        _SPOT_CONTRACT_PAIRS, key=lambda p: len(p[1]), reverse=True
+    ):
+        hit = _replace_service_token(base, contract, spot)
+        if hit is not None:
+            return hit
+    return None
+
+
+def service_contract_form(service_c: str) -> str:
+    """
+    Canonical contract SERVICE__C for SPOT↔contract (+ BU) family matching.
+    OC_RRBB_SPOT → OC_RRBB; OC_CNTR_SPOT → OC_CNTR_CY-CY; OC_CNTR_CY-CY_BU → OC_CNTR_CY-CY.
+    """
+    s = service_without_bu(service_c).strip()
+    if not s:
+        return s
+    su = s.upper()
+    for spot, contract in _SPOT_CONTRACT_PAIRS:
+        if su == spot.upper() or su == contract.upper():
+            return contract
+    return s
+
+
+def _spot_family_keys(key: str) -> list[str]:
+    """Related SPOT/contract/BU KEY strings for sibling lookup (excluding ``key``)."""
+    out: list[str] = []
+    seen: set[str] = {key}
+
+    def _add(candidate: str | None) -> None:
+        if not candidate or candidate in seen:
+            return
+        seen.add(candidate)
+        out.append(candidate)
+
+    ns = non_spot_key(key)
+    if ns:
+        _add(ns)
+        _add(bu_key(ns))
+    sp = spot_key(key)
+    _add(sp)
+    # Contract update may also need the BU form of its SPOT sibling's contract
+    # (already covered). If key is SPOT, ns handles contract + BU.
+    return out
+
+
 def find_lanes_for_key(ra: RateCardWorkbook, key: str) -> tuple[list[RaLane], str | None]:
     """
     Resolve RA lanes for an update KEY.
 
-    1) Exact KEY (including a part of slash-combined KEY cells)
-    2) If missing: look for the key / BU↔non-BU sibling in slash-combined KEY rows
-    3) If still missing:
-         - BU update → standalone non-BU sibling (update that lane; slash-append KEY/SERVICE)
-         - non-BU update → standalone BU sibling (same; do not create a second lane)
+    Collects *all* related lanes (do not stop at the first exact KEY hit):
+      1) Exact KEY (including a part of slash-combined KEY cells)
+      2) Slash rows with BU↔non-BU / SPOT↔contract siblings
+      3) Standalone BU / SPOT sibling lanes
 
-    When resolved via slash / sibling, caller should apply BU preference write rules
-    (prefer non-BU KEY value when validities match).
+    Exact + SPOT sibling must both be returned when a contract remainder lane
+    was added beside an existing SPOT lane — otherwise ETSBAF periods that fall
+    inside the SPOT window only see the new contract lane and fail.
+
+    When any returned lane still lacks the exact KEY, caller should slash-append
+    and apply BU / SPOT preference write rules as applicable.
     """
     key = (key or "").strip()
     if not key:
         return [], None
 
-    direct = ra.find_by_key(key)
-    if direct:
-        return list(direct), None
-
     sibling_non_bu = non_bu_key(key) if "_BU-" in key else None
     sibling_bu = bu_key(key) if "_BU-" not in key else None
+    spot_family = _spot_family_keys(key)
 
     def _dedupe(lanes: list[RaLane]) -> list[RaLane]:
         seen: set[int] = set()
@@ -71,58 +170,93 @@ def find_lanes_for_key(ra: RateCardWorkbook, key: str) -> tuple[list[RaLane], st
             out.append(lane)
         return out
 
-    # Slash-combined KEY rows containing this key or its BU↔non-BU sibling
-    slash_hits: list[RaLane] = []
+    hits: list[RaLane] = list(ra.find_by_key(key))
+    via_spot = False
+    via_bu = False
+
+    # Slash-combined KEY rows containing this key or BU / SPOT siblings
     for lane in ra.lanes:
         if "/" not in (lane.key_raw or ""):
             continue
         parts = set(lane.keys)
         if key in parts:
-            slash_hits.append(lane)
+            hits.append(lane)
             continue
         if sibling_non_bu and sibling_non_bu in parts:
-            slash_hits.append(lane)
+            hits.append(lane)
+            via_bu = True
             continue
         if sibling_bu and sibling_bu in parts:
-            slash_hits.append(lane)
+            hits.append(lane)
+            via_bu = True
             continue
-        # non-BU update: slash row has BU part that strips to this key
         if "_BU-" not in key:
+            matched_bu_part = False
             for part in parts:
                 if "_BU-" in part and non_bu_key(part) == key:
-                    slash_hits.append(lane)
+                    hits.append(lane)
+                    via_bu = True
+                    matched_bu_part = True
                     break
+            if matched_bu_part:
+                continue
+        if any(sib in parts for sib in spot_family):
+            hits.append(lane)
+            via_spot = True
 
-    if slash_hits:
-        via = (
-            sibling_non_bu
-            if sibling_non_bu and all(key not in l.keys for l in slash_hits)
-            else key
-        )
-        return _dedupe(slash_hits), (
-            f"KEY resolved via slash-combined KEY row (matched {via}; "
-            f"apply BU preference vs non-BU keys)"
-        )
-
-    # BU update with no slash pair: use standalone non-BU sibling lanes
+    # Standalone BU siblings
     if sibling_non_bu:
-        sib_lanes = ra.find_by_key(sibling_non_bu)
-        if sib_lanes:
-            return list(sib_lanes), (
-                f"KEY resolved via non-BU sibling {sibling_non_bu} "
-                f"(apply BU preference vs non-BU keys)"
-            )
-
-    # non-BU update with no slash pair: use standalone BU sibling (do not add a 2nd lane)
+        hits.extend(ra.find_by_key(sibling_non_bu))
+        if ra.find_by_key(sibling_non_bu):
+            via_bu = True
     if sibling_bu:
-        sib_lanes = ra.find_by_key(sibling_bu)
-        if sib_lanes:
-            return list(sib_lanes), (
-                f"KEY resolved via BU sibling {sibling_bu} "
-                f"(apply BU preference vs non-BU keys)"
-            )
+        hits.extend(ra.find_by_key(sibling_bu))
+        if ra.find_by_key(sibling_bu):
+            via_bu = True
 
-    return [], None
+    # Standalone SPOT ↔ contract siblings
+    for sib in spot_family:
+        sib_lanes = ra.find_by_key(sib)
+        if sib_lanes:
+            hits.extend(sib_lanes)
+            via_spot = True
+
+    lanes = _dedupe(hits)
+    if not lanes:
+        return [], None
+
+    # Lanes that do not already carry this exact KEY need slash-append / notes
+    needs_alias = [lane for lane in lanes if key not in lane.keys]
+    if not needs_alias:
+        return lanes, None
+
+    if via_spot or any(
+        any(sib in lane.keys for sib in spot_family) for lane in needs_alias
+    ):
+        via = next(
+            (
+                sib
+                for sib in spot_family
+                if any(sib in lane.keys for lane in needs_alias)
+            ),
+            spot_family[0] if spot_family else key,
+        )
+        return lanes, (
+            f"KEY resolved via SPOT sibling {via} "
+            f"(slash-append KEY/SERVICE for SPOT↔contract)"
+        )
+
+    if via_bu or sibling_non_bu or sibling_bu:
+        via = sibling_non_bu or sibling_bu or key
+        return lanes, (
+            f"KEY resolved via {'non-BU' if sibling_non_bu else 'BU'} sibling {via} "
+            f"(apply BU preference vs non-BU keys)"
+        )
+
+    return lanes, (
+        f"KEY resolved via slash-combined KEY row (matched {key}; "
+        f"apply BU preference vs non-BU keys)"
+    )
 
 
 @dataclass
@@ -130,8 +264,10 @@ class MatchResult:
     lanes: list[RaLane]
     ok: bool
     reason: str | None
-    # When True: ETS may be written even though update/cost validity is wider
-    # than the matched lane(s). BAF must not use this path.
+    # When True: period BAF/ETS may be written on overlapping lane(s) even when
+    # the update/cost window is not fully inside a single lane (and no contiguous
+    # cover). Cost headers keep their period; effective days are the intersection
+    # with lane validity (see cost_applies_on_lane).
     ets_wider_than_lane: bool = False
 
 
@@ -182,9 +318,13 @@ def validate_lane_details_excluding_validity(
 
     if service_c and lane.service_c:
         if not value_in_multi(service_c, lane.service_c) and service_c.strip() != lane.service_c.strip():
-            # BU ↔ non-BU are the same lane family (slash-append KEY/SERVICE later)
-            u = service_without_bu(service_c).strip().upper()
-            ra_norm = {service_without_bu(p).strip().upper() for p in split_multi(lane.service_c)}
+            # BU ↔ non-BU and SPOT ↔ contract are the same lane family
+            # (slash-append KEY/SERVICE later)
+            u = service_contract_form(service_c).strip().upper()
+            ra_norm = {
+                service_contract_form(p).strip().upper()
+                for p in split_multi(lane.service_c)
+            }
             if not u or u not in ra_norm:
                 return False, f"SERVICE__C mismatch: update={service_c!r} ra={lane.service_c!r}"
 

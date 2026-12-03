@@ -21,6 +21,10 @@ BODY_PERIOD_ONLY_RE = re.compile(
 )
 BODY_EQ_ONLY_RE = re.compile(r"^(?P<eq>\S+)$")
 
+# Fee-only weight Suez and legacy "Suez Canal Charge (SCANAL)" are the same cost.
+SUEZ_CANAL_FEE = "Suez Canal Charge"
+SUEZ_CANAL_LEGACY_EQ = "SCANAL"
+
 
 @dataclass(frozen=True)
 class CostColumn:
@@ -51,6 +55,31 @@ class CostColumn:
         if self.flat_col is not None and self.flat_is_min:
             return self.flat_col
         return None
+
+
+def is_suez_canal_weight_column(cost: CostColumn) -> bool:
+    """True for ``Suez Canal Charge`` or ``Suez Canal Charge (SCANAL)``."""
+    if cost.fee_name != SUEZ_CANAL_FEE:
+        return False
+    eq = (cost.equipment or "").strip().upper() or None
+    return eq is None or eq == SUEZ_CANAL_LEGACY_EQ
+
+
+def match_suez_canal_weight_columns(
+    cost_columns: list[CostColumn],
+) -> list[CostColumn]:
+    """
+    Columns treated as the weight Suez Canal Charge.
+
+    Prefer fee-only header over legacy ``(SCANAL)`` when both exist.
+    """
+    hits = [c for c in cost_columns if is_suez_canal_weight_column(c)]
+    if not hits:
+        return []
+    fee_only = [c for c in hits if c.equipment is None]
+    if fee_only:
+        return fee_only[:1]
+    return hits[:1]
 
 
 def parse_cost_header(header: str) -> tuple[str, str | None, object | None, object | None]:
@@ -183,6 +212,11 @@ def find_cost_columns(
 
     # Fee-only costs (Biofuel Fee, Documentation Fee, USTR301 Fee, ...)
     if eq is None:
+        if fee == SUEZ_CANAL_FEE:
+            suez = match_suez_canal_weight_columns(cost_columns)
+            if suez:
+                return suez, None
+            return [], f"Cost column not found: {fee}"
         matches = [
             c
             for c in cost_columns
@@ -196,6 +230,13 @@ def find_cost_columns(
             return [], f"Ambiguous cost columns for {fee}: {[c.header for c in matches]}"
         # Fee-only only (e.g. weight War Risk Fee) — do not fall back to
         # container-scoped War Risk Fee (22G0)/(42G0)/...
+        return [], f"Cost column not found: {fee}"
+
+    # Legacy Suez Canal Charge (SCANAL) ≡ fee-only Suez Canal Charge
+    if fee == SUEZ_CANAL_FEE and eq == SUEZ_CANAL_LEGACY_EQ and not require_period:
+        suez = match_suez_canal_weight_columns(cost_columns)
+        if suez:
+            return suez, None
         return [], f"Cost column not found: {fee}"
 
     update_eq = eq

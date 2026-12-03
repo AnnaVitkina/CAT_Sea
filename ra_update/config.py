@@ -12,9 +12,14 @@ _COLAB_CAT_SEA = (
 
 def _resolve_io_dirs() -> tuple[Path, Path, Path | None]:
     """
-    Prefer Colab Drive folders when available; otherwise local repo input/output.
+    Prefer Hub upload workspace (RMT_DATA_ROOT), then Colab Drive, else local repo.
     Never touch the Drive path on Windows (colon in share name → WinError 123).
     """
+    for key in ("RMT_DATA_ROOT", "CAT_SEA_DATA_ROOT", "DATA_ROOT"):
+        override = os.environ.get(key, "").strip()
+        if override:
+            data_root = Path(override).expanduser()
+            return data_root / "input", data_root / "output", data_root
     if os.name != "nt":
         colab_root = Path(_COLAB_CAT_SEA)
         if colab_root.is_dir():

@@ -34,15 +34,10 @@ def build_contiguous_periods_from_boundaries(
     expiries: set[date] | list[date],
 ) -> list[tuple[date, date]]:
     """
-    Build non-overlapping, gap-free validity periods for DFT BAF / DFT ETS.
+    Legacy effective-chain builder (starts = unique RATE_EFFECTIVE only).
 
-    Starts = unique RATE_EFFECTIVE dates (sorted).
-    For each start S_i: end = day before S_{i+1}, else max(RATE_EXPIRATION).
-
-    Example BAF (effectives 15.07 + 15.10, expiries 14.10 + 31.10):
-      15.07.2026-14.10.2026, 15.10.2026-31.10.2026
-    Example ETS (effectives 15.07 + 01.10 + 15.10, expiries 14.10 + 31.10):
-      15.07.2026-30.09.2026, 01.10.2026-14.10.2026, 15.10.2026-31.10.2026
+    Prefer ``build_dft_catalog_periods`` / ``dft_periods_from_update_df``, which
+    partition real update windows so nested same-start expiries also cut.
     """
     starts = sorted({d for d in effectives if d is not None})
     ends = {d for d in expiries if d is not None}
@@ -61,33 +56,62 @@ def build_contiguous_periods_from_boundaries(
     return out
 
 
-def collect_dft_boundary_dates(
+def build_dft_catalog_periods(
+    update_periods: list[tuple[date, date]],
+) -> list[tuple[date, date]]:
+    """
+    Build non-overlapping, abutting DFT cost validities from update windows.
+
+    Partitions the union of update periods (same idea as crossing BASE cuts), so:
+
+      01.11.2026-31.10.2027 + 01.11.2026-31.10.2029
+        → 01.11.2026-31.10.2027 | 01.11.2027-31.10.2029
+
+      15.07.2026-14.10.2026 + 15.10.2026-31.10.2026
+        → 15.07.2026-14.10.2026 | 15.10.2026-31.10.2026
+
+    The long update then resolves to a gap-free cover of both columns and
+    writes into each; the short update prefers the exact first column.
+    """
+    from .lane_add import partition_periods_to_segments
+
+    cleaned: list[tuple[date, date]] = []
+    seen: set[tuple[date, date]] = set()
+    for a, b in update_periods:
+        if a is None or b is None or a > b:
+            continue
+        key = (a, b)
+        if key in seen:
+            continue
+        seen.add(key)
+        cleaned.append(key)
+    return partition_periods_to_segments(cleaned)
+
+
+def collect_dft_update_periods(
     df: pd.DataFrame,
     *,
     charge_keys: set[str],
     ra=None,
     sheet: str = "ETSBAF",
-) -> tuple[set[date], set[date]]:
+) -> list[tuple[date, date]]:
     """
-    Collect RATE_EFFECTIVE / RATE_EXPIRATION dates from update rows that have
+    Collect RATE_EFFECTIVE–RATE_EXPIRATION windows from update rows that have
     a non-empty rate for the given DFT charge keys (e.g. DFTBAF, DFTEU_ETS).
 
-    When `ra` is provided, only rows that remain after out-of-scope filtering
-    and that target an RA lane (existing KEY / sibling) contribute boundaries.
-    Otherwise out-of-RA keys inject spurious effectives (e.g. 28.07, 07.08)
-    and slice DFT catalog periods that no in-scope lane needs.
+    When ``ra`` is provided, only rows that target an RA lane contribute
+    (avoids out-of-RA keys slicing the DFT catalog).
     """
     from .equipment_decisions import update_row_targets_ra
 
-    effectives: set[date] = set()
-    expiries: set[date] = set()
+    periods: list[tuple[date, date]] = []
     keys_u = {k.upper() for k in charge_keys}
     for _, row in df.iterrows():
         if ra is not None and not update_row_targets_ra(ra, row, sheet):
             continue
         vf = parse_date(row.get("RATE_EFFECTIVE_DATE__C"))
         vt = parse_date(row.get("RATE_EXPIRATION_DATE__C"))
-        if vf is None or vt is None:
+        if vf is None or vt is None or vf > vt:
             continue
         hit = False
         for col, raw in row.items():
@@ -103,8 +127,25 @@ def collect_dft_boundary_dates(
                 hit = True
                 break
         if hit:
-            effectives.add(vf)
-            expiries.add(vt)
+            periods.append((vf, vt))
+    return periods
+
+
+def collect_dft_boundary_dates(
+    df: pd.DataFrame,
+    *,
+    charge_keys: set[str],
+    ra=None,
+    sheet: str = "ETSBAF",
+) -> tuple[set[date], set[date]]:
+    """Collect unique effectives / expiries from DFT update windows."""
+    effectives: set[date] = set()
+    expiries: set[date] = set()
+    for vf, vt in collect_dft_update_periods(
+        df, charge_keys=charge_keys, ra=ra, sheet=sheet
+    ):
+        effectives.add(vf)
+        expiries.add(vt)
     return effectives, expiries
 
 
@@ -118,14 +159,14 @@ def dft_periods_from_update_df(
     sheet: str = "ETSBAF",
 ) -> list[tuple[date, date]]:
     """
-    Derive DFT cost validity periods from in-scope update rows that target
-    the RA, then cut each period to the RA agreement window (do not create
-    headers past agreement Valid to / before Valid from).
+    Derive DFT cost validity periods from in-scope update windows that target
+    the RA (abutting partition of those windows), then cut each period to the
+    RA agreement window.
     """
-    effectives, expiries = collect_dft_boundary_dates(
+    update_periods = collect_dft_update_periods(
         df, charge_keys=charge_keys, ra=ra, sheet=sheet
     )
-    periods = build_contiguous_periods_from_boundaries(effectives, expiries)
+    periods = build_dft_catalog_periods(update_periods)
     if agreement_from is None and agreement_to is None:
         return periods
     out: list[tuple[date, date]] = []
@@ -459,6 +500,7 @@ def resolve_dft_period_columns(
     update_to: date,
     dft_periods: list[tuple[date, date]],
     template_fee_fallback: str | None = None,
+    exclude_start_cols: set[int] | frozenset[int] | None = None,
 ) -> tuple[list[CostColumn], str | None]:
     """
     DFT BAF / EU ETS cost columns:
@@ -471,10 +513,15 @@ def resolve_dft_period_columns(
          and any leftover holes) — never recreate periods that already exist.
          Partial overlap is OK: fill the gap (e.g. 01.11–31.08 after
          15.07–14.10 + 15.10–31.10) instead of failing.
+
+    ``exclude_start_cols`` retires wide covering columns after a DFT BAF cost
+    split so writes prefer the abutting exact slices instead.
     """
     from .period_cover import periods_cover_without_gaps
 
     same = _dft_fee_columns(ra, fee_name)
+    if exclude_start_cols:
+        same = [c for c in same if c.start_col not in exclude_start_cols]
 
     containers = [
         c
@@ -639,6 +686,7 @@ def ensure_baf_cost_columns(
     update_to: date,
     baf_create_store=None,
     dft_periods: list[tuple[date, date]] | None = None,
+    exclude_start_cols: set[int] | frozenset[int] | None = None,
 ) -> tuple[list[CostColumn], str | None]:
     """
     Ensure BAF Fee columns exist for periods covering the update.
@@ -656,6 +704,7 @@ def ensure_baf_cost_columns(
             update_from=update_from,
             update_to=update_to,
             dft_periods=dft_periods,
+            exclude_start_cols=exclude_start_cols,
         )
 
     note = baf_period_validation_note(update_from, update_to)
@@ -737,6 +786,7 @@ def ensure_ets_cost_columns(
     agreement_from: date | None,
     agreement_to: date | None,
     dft_periods: list[tuple[date, date]] | None = None,
+    exclude_start_cols: set[int] | frozenset[int] | None = None,
 ) -> tuple[list[CostColumn], str | None]:
     """
     EU ETS: prefer a column covering the update (typically full rate-card /
@@ -756,6 +806,7 @@ def ensure_ets_cost_columns(
             update_to=update_to,
             dft_periods=dft_periods,
             template_fee_fallback="BAF Fee",
+            exclude_start_cols=exclude_start_cols,
         )
 
     same = [

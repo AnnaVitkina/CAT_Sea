@@ -67,15 +67,16 @@ def run_pipeline(
         raise FileNotFoundError(update_path)
 
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    print(f"Loading RA: {ra_path.name}")
+    print(f"Loading RA: {ra_path.name}", flush=True)
     ra = RateCardWorkbook(ra_path)
     print(
         f"  title={ra.agreement_title!r} lanes={len(ra.lanes)} "
         f"cost_columns={len(ra.cost_columns)} "
-        f"agreement_validity={ra.agreement_valid_from}..{ra.agreement_valid_to}"
+        f"agreement_validity={ra.agreement_valid_from}..{ra.agreement_valid_to}",
+        flush=True,
     )
 
-    print("Resolving missing equipment cost columns...")
+    print("Resolving missing equipment cost columns...", flush=True)
     equipment_store = EquipmentDecisionStore()
     resolve_missing_equipment_interactive(
         ra,
@@ -85,7 +86,7 @@ def run_pipeline(
         interactive=interactive_equipment,
     )
 
-    print("Resolving BAF Fee monthly create cutoffs...")
+    print("Resolving BAF Fee monthly create cutoffs...", flush=True)
     baf_create_store = BafCreateStore()
     resolve_baf_create_cutoffs(
         ra,
@@ -100,6 +101,7 @@ def run_pipeline(
         ra,
         equipment_store=equipment_store,
         baf_create_store=baf_create_store,
+        interactive=interactive_equipment,
     )
 
     # Record BAF create-until decisions in issues/notes
@@ -121,10 +123,12 @@ def run_pipeline(
 
     # Intentionally BASE then ETSBAF so BASE lane splits are visible to ETSBAF.
     for sheet in UPDATE_SHEETS:
-        print(f"Processing update sheet: {sheet}")
+        print(f"Processing update sheet: {sheet}", flush=True)
+        print(f"  Reading {update_path.name} / {sheet}…", flush=True)
         df = pd.read_excel(update_path, sheet_name=sheet)
-        print(f"  rows={len(df)}")
+        print(f"  rows={len(df)}", flush=True)
         applier.process_sheet(sheet, df)
+        print(f"  Finished update sheet: {sheet}", flush=True)
 
     stats = applier.stats
     changed = sum(1 for c in stats.changes if c.status == "changed")
@@ -132,18 +136,20 @@ def run_pipeline(
 
     prefix = pair_stem(ra_path, update_path)
     out_ra = output_dir / f"{prefix}_updated_{stamp}.xlsx"
-    print(f"Saving updated RA -> {out_ra.name}")
+    print(f"Saving updated RA -> {out_ra.name}", flush=True)
     ra.save(out_ra)
 
+    print("Writing issues/changes reports…", flush=True)
     report_paths = write_reports(stats, output_dir, stamp, name_prefix=prefix)
     real_issues, notes = count_real_issues_from_stats(stats)
     print(
         f"Done. changed={changed} already_equal={equal} "
         f"issues={real_issues} notes={notes} "
-        f"earlier_validity={len(stats.earlier_validity)}"
+        f"earlier_validity={len(stats.earlier_validity)}",
+        flush=True,
     )
-    print(f"Issues report: {report_paths['issues'].name}")
-    print(f"Changes report: {report_paths['changes'].name}")
+    print(f"Issues report: {report_paths['issues'].name}", flush=True)
+    print(f"Changes report: {report_paths['changes'].name}", flush=True)
 
     return PipelineResult(
         updated_ra_path=out_ra,

@@ -52,7 +52,12 @@ def choose_xlsx(
         print(f"  [{i}] {p.name}{mark}")
 
     while True:
-        raw = input(f"Choice [1-{len(files)}] (Enter={default_idx + 1}): ").strip()
+        # Print prompt with newline so Hub/readline UIs can detect it.
+        print(
+            f"Choice [1-{len(files)}] (Enter={default_idx + 1}):",
+            flush=True,
+        )
+        raw = input().strip()
         if not raw:
             return files[default_idx]
         if raw.isdigit():

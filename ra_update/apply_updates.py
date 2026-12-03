@@ -26,6 +26,13 @@ from .equipment_decisions import (
     ensure_weight_suez_canal_charge,
     ensure_weight_war_risk_fee,
 )
+from .dft_cost_split import (
+    DFT_COST_SPLIT_CHARGE_TYPES,
+    apply_dft_period_cost_split,
+    prompt_dft_lane_vs_cost_split,
+    qualify_leak_for_cost_split,
+    simulate_projected_new_rows,
+)
 from .period_fees import (
     dft_periods_from_update_df,
     ensure_baf_cost_columns,
@@ -33,10 +40,13 @@ from .period_fees import (
 )
 from .lane_add import (
     choose_widest_period,
+    covering_source_periods,
     create_lane_from_update,
     currency_for_rate,
     is_missing_lane_addable,
+    partition_periods_to_segments,
     periods_partially_overlap_without_nesting,
+    ra_kind,
     resolve_nested_validity_cuts,
 )
 from .lane_identity import sync_lane_identity_from_update
@@ -51,7 +61,7 @@ from .matching import (
     find_lanes_for_key,
     lanes_overlapping_update,
     select_lane,
-    service_without_bu,
+    service_contract_form,
     validate_lane_details_excluding_validity,
 )
 from .parsing import iter_update_rates, numbers_equal, to_number
@@ -238,10 +248,13 @@ class UpdateApplier:
         ra: RateCardWorkbook,
         equipment_store: EquipmentDecisionStore | None = None,
         baf_create_store: BafCreateStore | None = None,
+        *,
+        interactive: bool = True,
     ):
         self.ra = ra
         self.equipment_store = equipment_store or EquipmentDecisionStore()
         self.baf_create_store = baf_create_store or BafCreateStore()
+        self.interactive = interactive
         # cells already written in this run: (row, col) -> value
         self.written: dict[tuple[int, int], Any] = {}
         # equipment code that produced each written rate cell (for alias dual-values)
@@ -255,6 +268,12 @@ class UpdateApplier:
         # DFT BAF/ETS validity catalogs (from all update effectives/expiries)
         self._dft_baf_periods: list[tuple[date, date]] | None = None
         self._dft_ets_periods: list[tuple[date, date]] | None = None
+        # When True, slice covering DFT BAF / EU ETS costs instead of lane-splitting
+        self._dft_baf_prefer_cost_split: bool = False
+        # Covering cost start_col -> already sliced for this run (BAF + EU ETS)
+        self._dft_baf_cost_splits_done: set[int] = set()
+        # Covering start_col -> update periods that forced the split
+        self._dft_baf_split_updates: dict[int, list[tuple[date, date]]] = {}
 
     def _find_costs(
         self,
@@ -278,6 +297,11 @@ class UpdateApplier:
 
         # BAF: container = monthly 15→14; DFT = contiguous periods from all *DFTBAF rows
         if ra_fee_name == "BAF Fee" and require_period and valid_from and valid_to and eq:
+            retire = (
+                self._dft_baf_cost_splits_done
+                if self._dft_baf_prefer_cost_split and eq_u == "DFT"
+                else None
+            )
             cols, note = ensure_baf_cost_columns(
                 self.ra,
                 equipment=eq_u,
@@ -285,6 +309,7 @@ class UpdateApplier:
                 update_to=valid_to,
                 baf_create_store=self.baf_create_store,
                 dft_periods=self._dft_baf_periods if eq_u == "DFT" else None,
+                exclude_start_cols=retire,
             )
             if note and sheet_name is not None:
                 self._issue(
@@ -306,6 +331,11 @@ class UpdateApplier:
         # EU ETS: prefer covering column; else create.
         # DFT uses contiguous periods from all *DFTEU_ETS rows (not exact-row create).
         if ra_fee_name == "EU ETS Fee" and require_period and valid_from and valid_to and eq:
+            retire = (
+                self._dft_baf_cost_splits_done
+                if self._dft_baf_prefer_cost_split and eq_u == "DFT"
+                else None
+            )
             if eq_u == "DFT" and self._dft_ets_periods is not None:
                 created, cerr = ensure_ets_cost_columns(
                     self.ra,
@@ -315,6 +345,7 @@ class UpdateApplier:
                     agreement_from=self.ra.agreement_valid_from,
                     agreement_to=self.ra.agreement_valid_to,
                     dft_periods=self._dft_ets_periods,
+                    exclude_start_cols=retire,
                 )
                 if created:
                     return created, None
@@ -361,7 +392,7 @@ class UpdateApplier:
                 return [created], None
             return [], cerr or err or "War Risk Fee (weight) cost column not found"
 
-        # *DFTWM_SCANAL → fee-only Suez Canal Charge (Weight/chargeable kg); create if missing
+        # *DFTWM_SCANAL → Suez Canal Charge or legacy (SCANAL); create if missing
         if ra_fee_name == "Suez Canal Charge" and not eq_u and not require_period:
             cols, err = find_cost_columns(
                 self.ra.cost_columns,
@@ -374,21 +405,13 @@ class UpdateApplier:
             )
             if cols:
                 return cols, None
-            # Legacy RA header "Suez Canal Charge (SCANAL)"
-            legacy = [
-                c
-                for c in self.ra.cost_columns
-                if c.fee_name == "Suez Canal Charge"
-                and (c.equipment or "").upper() == "SCANAL"
-            ]
-            if legacy:
-                return legacy, None
             created, cerr = ensure_weight_suez_canal_charge(self.ra)
             if created:
                 return [created], None
             return [], cerr or err or "Suez Canal Charge (weight) cost column not found"
 
         # *DFTWM_COGH → fee-only Handled Goods Fee (Weight/chargeable kg); create if missing
+        # Sea FR: never auto-create Handled Goods Fee — use existing column only.
         if ra_fee_name == "Handled Goods Fee" and not eq_u and not require_period:
             cols, err = find_cost_columns(
                 self.ra.cost_columns,
@@ -401,6 +424,12 @@ class UpdateApplier:
             )
             if cols:
                 return cols, None
+            if ra_kind(self.ra.agreement_title) == "sea_fr":
+                return [], (
+                    err
+                    or "Handled Goods Fee not on Sea FR rate card "
+                    "(not creating column)"
+                )
             created, cerr = ensure_weight_handled_goods_fee(self.ra)
             if created:
                 return [created], None
@@ -429,6 +458,9 @@ class UpdateApplier:
         # that target an RA lane (ignore out-of-scope / non-matching KEYs),
         # then create catalog columns up front.
         if mode == "ETSBAF":
+            self._dft_baf_prefer_cost_split = False
+            self._dft_baf_cost_splits_done = set()
+            self._dft_baf_split_updates = {}
             self._dft_baf_periods = dft_periods_from_update_df(
                 df,
                 charge_keys={"DFTBAF"},
@@ -512,12 +544,204 @@ class UpdateApplier:
             self._dft_baf_periods = None
             self._dft_ets_periods = None
 
-        for idx, row in df.iterrows():
+        if mode == "ETSBAF":
+            self._resolve_dft_baf_lane_vs_cost_split(sheet_name, df)
+
+        total = len(df)
+        report_every = max(100, total // 10) if total else 100
+        for n, (idx, row) in enumerate(df.iterrows(), start=1):
             self.stats.processed_update_rows += 1
             self._process_update_row(sheet_name, mode, idx, row, pending_adds)
+            if n == 1 or n == total or n % report_every == 0:
+                print(
+                    f"  {sheet_name}: processed {n}/{total} update rows",
+                    flush=True,
+                )
 
         if pending_adds:
+            print(
+                f"  {sheet_name}: applying pending lane adds…",
+                flush=True,
+            )
             self._flush_pending_lane_adds(sheet_name, pending_adds)
+
+    def _resolve_dft_baf_lane_vs_cost_split(
+        self, sheet_name: str, df: pd.DataFrame
+    ) -> None:
+        """
+        Pre-scan ETSBAF *DFTBAF / *DFTEU_ETS writes that would lane-split only
+        because a covering DFT/period-only BAF or EU ETS Fee leaks. Ask once:
+        lane split (default) vs cost split.
+        """
+        leaks = []
+        for idx, row in df.iterrows():
+            meta = self._meta(row)
+            key = meta["key"]
+            if not key or service_out_of_scope_reason(meta["service_c"]):
+                continue
+            (
+                effective_from,
+                effective_to,
+                _cs,
+                _ce,
+                clamp_err,
+            ) = clamp_update_to_agreement(
+                meta["valid_from"],
+                meta["valid_to"],
+                self.ra.agreement_valid_from,
+                self.ra.agreement_valid_to,
+            )
+            if clamp_err or effective_from is None or effective_to is None:
+                continue
+            meta["valid_from"] = effective_from
+            meta["valid_to"] = effective_to
+
+            rates = iter_update_rates(row, sheet_name)
+            dft_period_rates = [
+                r
+                for r in rates
+                if not r.get("unsupported")
+                and (r.get("charge_type") or "").upper()
+                in DFT_COST_SPLIT_CHARGE_TYPES
+            ]
+            if not dft_period_rates:
+                continue
+
+            candidates, key_resolve_note = find_lanes_for_key(self.ra, key)
+            service_for_match = meta["service_c"]
+            if key_resolve_note and (
+                _key_has_bu(key)
+                or _key_has_spot(key)
+                or "SPOT sibling" in key_resolve_note
+            ):
+                service_for_match = service_contract_form(meta["service_c"])
+            match = select_lane(
+                candidates,
+                carrier=meta["carrier"],
+                service_c=service_for_match,
+                origin_country=meta["origin_country"],
+                dest_country=meta["dest_country"],
+                origin_code=meta["origin_code"],
+                dest_code=meta["dest_code"],
+                update_from=meta["valid_from"],
+                update_to=meta["valid_to"],
+                mode="ETSBAF",
+            )
+            if not match.ok or not match.lanes:
+                # ets_wider path does not lane-split
+                continue
+
+            # One cost resolve per distinct fee/equipment among DFT period rates
+            seen_fee_eq: set[tuple[str, str]] = set()
+            for sample in dft_period_rates:
+                rule = sample.get("rule")
+                if rule is None:
+                    continue
+                fee_eq = (
+                    str(rule.ra_fee_name),
+                    str(sample.get("equipment") or "").upper(),
+                )
+                if fee_eq in seen_fee_eq:
+                    continue
+                seen_fee_eq.add(fee_eq)
+                costs, _err = self._find_costs(
+                    ra_fee_name=rule.ra_fee_name,
+                    equipment=sample.get("equipment"),
+                    valid_from=meta["valid_from"],
+                    valid_to=meta["valid_to"],
+                    require_period=rule.require_period,
+                )
+                if not costs:
+                    continue
+
+                charge_type = (sample.get("charge_type") or "DFTBAF").upper()
+                for lane in match.lanes:
+                    leak = qualify_leak_for_cost_split(
+                        key=key,
+                        lane=lane,
+                        costs=costs,
+                        update_from=meta["valid_from"],
+                        update_to=meta["valid_to"],
+                        charge_type=charge_type,
+                    )
+                    if leak is not None:
+                        leaks.append(leak)
+                        self._dft_baf_split_updates.setdefault(
+                            leak.covering.start_col, []
+                        ).append((leak.update_from, leak.update_to))
+
+        if not leaks:
+            return
+
+        fee_names = sorted(
+            {
+                (leak.covering.fee_name or "").strip()
+                for leak in leaks
+                if leak.covering.fee_name
+            }
+        )
+        fee_labels = " / ".join(fee_names) if fee_names else None
+
+        projected = simulate_projected_new_rows(leaks)
+        decision = prompt_dft_lane_vs_cost_split(
+            projected_new_rows=projected,
+            qualified_count=len(leaks),
+            interactive=self.interactive,
+            fee_labels=fee_labels,
+        )
+        self._dft_baf_prefer_cost_split = decision.prefer_cost_split
+        for note in decision.notes:
+            self._issue(
+                sheet=sheet_name,
+                update_row_index=-1,
+                key="",
+                rate_col=None,
+                equipment="DFT",
+                charge_type="DFTBAF",
+                new_value=None,
+                lane_no=None,
+                ra_row=None,
+                reason=note,
+            )
+
+        if not decision.prefer_cost_split:
+            return
+
+        # Apply cost splits for each covering column (union of update periods)
+        for start_col, periods in self._dft_baf_split_updates.items():
+            covering = next(
+                (c for c in self.ra.cost_columns if c.start_col == start_col),
+                None,
+            )
+            if covering is None:
+                continue
+            uniq: list[tuple[date, date]] = []
+            seen: set[tuple[date, date]] = set()
+            for p in periods:
+                if p not in seen:
+                    seen.add(p)
+                    uniq.append(p)
+            charge_type = (
+                "DFTEU_ETS"
+                if (covering.fee_name or "") == "EU ETS Fee"
+                else "DFTBAF"
+            )
+            # Existing column is retargeted to the first segment (still matchable);
+            # later segments are appended — no need to retire the original start_col.
+            _cols, notes = apply_dft_period_cost_split(self.ra, covering, uniq)
+            for note in notes:
+                self._issue(
+                    sheet=sheet_name,
+                    update_row_index=-1,
+                    key="",
+                    rate_col=None,
+                    equipment="DFT",
+                    charge_type=charge_type,
+                    new_value=None,
+                    lane_no=None,
+                    ra_row=None,
+                    reason=note,
+                )
 
     def _meta(self, row: pd.Series) -> dict:
         def s(col: str) -> str:
@@ -660,9 +884,13 @@ class UpdateApplier:
 
         candidates, key_resolve_note = find_lanes_for_key(self.ra, key)
         service_for_match = meta["service_c"]
-        # BU KEY resolved onto non-BU / slash-paired lanes: match service without _BU
-        if key_resolve_note and _key_has_bu(key):
-            service_for_match = service_without_bu(meta["service_c"])
+        # BU / SPOT KEY resolved onto sibling lane: match on contract service family
+        if key_resolve_note and (
+            _key_has_bu(key)
+            or _key_has_spot(key)
+            or "SPOT sibling" in key_resolve_note
+        ):
+            service_for_match = service_contract_form(meta["service_c"])
         match = select_lane(
             candidates,
             carrier=meta["carrier"],
@@ -675,7 +903,34 @@ class UpdateApplier:
             update_to=meta["valid_to"],
             mode=mode,
         )
-        if match.ok and key_resolve_note:
+        # SPOT alias apply only when the *matched* lane(s) still lack this KEY
+        # (exact contract remainder beside a SPOT lane must not count as SPOT apply).
+        spot_resolve = bool(
+            match.ok
+            and key_resolve_note
+            and "SPOT sibling" in key_resolve_note
+            and any(key not in lane.keys for lane in match.lanes)
+        )
+        if match.ok and key_resolve_note and (
+            spot_resolve or "SPOT sibling" not in key_resolve_note
+        ):
+            reason = key_resolve_note
+            if spot_resolve and match.lanes:
+                lane0 = next(
+                    (lane for lane in match.lanes if key not in lane.keys),
+                    match.lanes[0],
+                )
+                u_from, u_to = meta.get("valid_from"), meta.get("valid_to")
+                reason = (
+                    f"{key_resolve_note}. "
+                    f"Update {format_ra_date(u_from) if u_from else '?'}-"
+                    f"{format_ra_date(u_to) if u_to else '?'} applies on SPOT/"
+                    f"alias lane #{lane0.lane_no} "
+                    f"{format_ra_date(lane0.valid_from) if lane0.valid_from else '?'}-"
+                    f"{format_ra_date(lane0.valid_to) if lane0.valid_to else '?'}; "
+                    f"slash-append KEY/SERVICE and update overlapping period costs "
+                    f"(DFT BAF/ETS when present)."
+                )
             self._issue(
                 sheet=sheet_name,
                 update_row_index=idx,
@@ -686,7 +941,7 @@ class UpdateApplier:
                 new_value=None,
                 lane_no=",".join(l.lane_no for l in match.lanes[:5]) or None,
                 ra_row=match.lanes[0].row if match.lanes else None,
-                reason=key_resolve_note,
+                reason=reason,
             )
 
         ets_wider_than_lane = False
@@ -756,8 +1011,10 @@ class UpdateApplier:
                     return
 
                 # ETSBAF: update may be wider than lane / no contiguous cover.
-                # Apply container ETS + DFT BAF/ETS on overlapping lanes; other charges fail.
-                overlap_ok_charges = {"ETS", "DFTBAF", "DFTEU_ETS"}
+                # Apply period costs (container BAF/ETS, DFT BAF/ETS) on overlapping
+                # lanes; cost headers keep their 15→14 (or DFT) validity and
+                # cost_applies_on_lane clips to the lane window. Other charges fail.
+                overlap_ok_charges = {"BAF", "ETS", "DFTBAF", "DFTEU_ETS"}
                 ets_rates = [
                     r
                     for r in remaining
@@ -789,7 +1046,7 @@ class UpdateApplier:
                         rates = ets_rates + [
                             r for r in rates if r.get("unsupported")
                         ]
-                        # Non-ETS/non-DFT actionable rates still reported as failures
+                        # Non-period BAF/ETS actionable rates still reported as failures
                         if other_rates:
                             rate_cols = ", ".join(r["rate_col"] for r in other_rates)
                             self._issue(
@@ -889,6 +1146,15 @@ class UpdateApplier:
                     )
                 )
                 if syn.status == "mismatch_merged":
+                    id_reason = (
+                        f"Identity mismatch on {syn.field}: "
+                        f"RA={syn.old_value!r} update appended → {syn.new_value!r}"
+                    )
+                    if spot_resolve and syn.field in {"KEY", "SERVICE__C"}:
+                        id_reason = (
+                            f"SPOT↔contract slash-append on {syn.field}: "
+                            f"RA={syn.old_value!r} → {syn.new_value!r}"
+                        )
                     self._issue(
                         sheet=sheet_name,
                         update_row_index=idx,
@@ -899,10 +1165,7 @@ class UpdateApplier:
                         new_value=syn.new_value,
                         lane_no=lane.lane_no,
                         ra_row=lane.row,
-                        reason=(
-                            f"Identity mismatch on {syn.field}: "
-                            f"RA={syn.old_value!r} update appended → {syn.new_value!r}"
-                        ),
+                        reason=id_reason,
                     )
 
         # Track write targets per original matched lane (may become split result)
@@ -1040,6 +1303,30 @@ class UpdateApplier:
                     if not cost_applies_on_lane(cost, write_lane):
                         continue
 
+                    if spot_resolve and (r.get("charge_type") or "").upper() in {
+                        "DFTBAF",
+                        "DFTEU_ETS",
+                        "BAF",
+                        "ETS",
+                    }:
+                        self._issue(
+                            sheet=sheet_name,
+                            update_row_index=idx,
+                            key=key,
+                            rate_col=r["rate_col"],
+                            equipment=r.get("equipment"),
+                            charge_type=r.get("charge_type"),
+                            new_value=r.get("new_value"),
+                            lane_no=write_lane.lane_no,
+                            ra_row=write_lane.row,
+                            reason=(
+                                f"SPOT↔contract: update "
+                                f"{format_ra_date(u_from) if u_from else '?'}-"
+                                f"{format_ra_date(u_to) if u_to else '?'} "
+                                f"writes {cost.header!r} on lane #{write_lane.lane_no}"
+                            ),
+                        )
+
                     # Currency from update *_CURRENCY companion (esp. newly created costs)
                     self._write_currency(
                         lane=write_lane,
@@ -1121,6 +1408,16 @@ class UpdateApplier:
 
         if ets_wider_than_lane:
             u_from, u_to = meta["valid_from"], meta["valid_to"]
+            applied_types = sorted(
+                {
+                    (r.get("charge_type") or "").upper()
+                    for r in rates
+                    if not r.get("unsupported")
+                    and (r.get("charge_type") or "").upper()
+                    in {"BAF", "ETS", "DFTBAF", "DFTEU_ETS"}
+                }
+            )
+            charges_txt = ", ".join(applied_types) if applied_types else "period BAF/ETS"
             seen_rows: set[int] = set()
             for lane in matched_lanes:
                 target = write_targets[id(lane)]
@@ -1133,13 +1430,15 @@ class UpdateApplier:
                     key=key,
                     rate_col=None,
                     equipment=None,
-                    charge_type="ETS",
+                    charge_type=applied_types[0] if applied_types else "ETS",
                     new_value=None,
                     lane_no=target.lane_no,
                     ra_row=target.row,
                     reason=(
-                        "ETSBAF OK: EU ETS cost/update validity is wider than lane validity; "
-                        "ETS rate applied on overlapping lane without expanding lane dates. "
+                        f"ETSBAF OK: {charges_txt} cost/update validity is wider than "
+                        "lane validity; period rate applied on overlapping lane without "
+                        "expanding lane dates (cost window stays; effective days clipped "
+                        "to lane). "
                         f"update={format_ra_date(u_from)}-{format_ra_date(u_to)}, "
                         f"lane={format_ra_date(target.valid_from)}-"
                         f"{format_ra_date(target.valid_to)}"
@@ -1172,16 +1471,47 @@ class UpdateApplier:
                     )
                 )
 
+    @staticmethod
+    def _update_row_sort_key(idx) -> tuple:
+        """Stable sort key for update-file row order (int index, else string)."""
+        if isinstance(idx, bool):
+            return (2, str(idx))
+        if isinstance(idx, int):
+            return (0, idx)
+        if isinstance(idx, float):
+            return (0, int(idx)) if idx == int(idx) else (0, idx)
+        try:
+            return (0, int(idx))  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return (1, str(idx))
+
     def _flush_pending_lane_adds(
         self,
         sheet_name: str,
         pending_adds: dict[str, list[PendingLaneAdd]],
     ) -> None:
-        # Non-BU keys first so a later BU KEY can attach to that lane
-        # (slash-append KEY/SERVICE) instead of creating a second lane.
-        ordered_keys = sorted(
-            pending_adds.keys(),
-            key=lambda k: (1 if _key_has_bu(k) else 0, k),
+        # 1) Brand-new KEY lanes first, then validity remainders / splits (force_create).
+        # 2) Within each group, keep update-file order (first deferred row for that KEY).
+        # Sibling slash-attach still runs when an earlier add created the pair lane.
+        def _first_row_order(key: str) -> tuple:
+            items = pending_adds.get(key) or []
+            return min(
+                (self._update_row_sort_key(i.idx) for i in items),
+                default=(9, 0),
+            )
+
+        new_keys = [
+            k
+            for k, items in pending_adds.items()
+            if items and not any(i.force_create for i in items)
+        ]
+        split_keys = [
+            k
+            for k, items in pending_adds.items()
+            if items and any(i.force_create for i in items)
+        ]
+        ordered_keys = sorted(new_keys, key=_first_row_order) + sorted(
+            split_keys, key=_first_row_order
         )
         for key in ordered_keys:
             items = pending_adds.get(key) or []
@@ -1190,12 +1520,12 @@ class UpdateApplier:
 
             force_create = any(i.force_create for i in items)
 
-            # Before creating a BU lane: if non-BU (or slash) sibling now exists
-            # (including just created above), treat BU rows as updates of that lane.
+            # Before creating a lane: if BU/SPOT sibling now exists (including a
+            # contract/SPOT lane created above), slash-append via update instead.
             # Skip when force_create: we need a new validity segment, not a re-match.
-            if _key_has_bu(key) and not force_create:
-                cands, _note = find_lanes_for_key(self.ra, key)
-                if cands:
+            if not force_create:
+                cands, resolve_note = find_lanes_for_key(self.ra, key)
+                if cands and resolve_note:
                     for item in items:
                         self._process_update_row(
                             sheet_name,
@@ -1267,14 +1597,22 @@ class UpdateApplier:
           2) cut wide validity to day before narrow start
           3) apply each update row's own costs onto its validity lane
 
-        BU KEY: never create a second lane when the non-BU sibling is already
+        Multi-period (crossing / partial overlap without nesting):
+          01.10-31.10, 10.10-30.11, 09.09-30.09
+          → abutting segments 09.09-30.09 | 01.10-09.10 | 10.10-31.10 | 01.11-30.11
+          Exclusive segments get that update's costs; shared segments get every
+          covering update (same charge + different value → dual/red).
+
+        BU / SPOT KEY: never create a second lane when the sibling is already
         present — re-apply as an update (slash KEY/SERVICE + cost conflict rules),
         unless force_create (BASE validity segment missing → new lane).
         """
+        items = sorted(items, key=lambda i: self._update_row_sort_key(i.idx))
         force_create = any(i.force_create for i in items)
-        if _key_has_bu(key) and not force_create:
-            cands, _note = find_lanes_for_key(self.ra, key)
-            if cands:
+        if not force_create:
+            cands, resolve_note = find_lanes_for_key(self.ra, key)
+            # Sibling resolve only (exact KEY hit has resolve_note=None)
+            if cands and resolve_note:
                 for item in items:
                     self._process_update_row(
                         sheet_name,
@@ -1303,13 +1641,11 @@ class UpdateApplier:
             period_items.setdefault(period, []).append(item)
 
         periods = list(period_items.keys())
-        conflict = periods_partially_overlap_without_nesting(periods)
-        if conflict is not None:
-            raise ValueError(
-                f"Update periods overlap without nesting "
-                f"({format_ra_date(conflict[0])}-{format_ra_date(conflict[1])}); "
-                "cannot auto-add"
+        if periods_partially_overlap_without_nesting(periods) is not None:
+            self._add_missing_lanes_crossing_partition(
+                sheet_name, key, items, period_items
             )
+            return
 
         widest_period = choose_widest_period(periods)
         widest_item = period_items[widest_period][0]
@@ -1318,8 +1654,9 @@ class UpdateApplier:
         lanes_by_period: dict[tuple[date, date], Any] = {}
         seeded_for_key: set[tuple[int, int]] = set()
 
-        # 1) Create one lane per distinct update validity; seed costs from widest row
-        for period in sorted(periods, key=lambda p: (p[0], p[1])):
+        # 1) Create one lane per distinct update validity (update-file order);
+        #    seed costs from widest row
+        for period in periods:
             vf, vt = period
             lane, action = create_lane_from_update(
                 self.ra,
@@ -1439,6 +1776,130 @@ class UpdateApplier:
         # Seed markers no longer needed for this key
         self._seeded_cells -= seeded_for_key
 
+    def _add_missing_lanes_crossing_partition(
+        self,
+        sheet_name: str,
+        key: str,
+        items: list[PendingLaneAdd],
+        period_items: dict[tuple[date, date], list[PendingLaneAdd]],
+    ) -> None:
+        """
+        Crossing update validities: create one abutting BASE lane per atomic
+        segment and apply costs from every covering source update.
+
+        Shared segment (e.g. 10.10-31.10 covered by 01.10-31.10 and 10.10-30.11)
+        receives both updates with their original validities so differing rates
+        hit the existing dual/red conflict path.
+        """
+        periods = list(period_items.keys())
+        segments = partition_periods_to_segments(periods)
+        if not segments:
+            raise ValueError(
+                "Update periods overlap without nesting; "
+                "crossing-period split produced no segments"
+            )
+
+        widest_period = choose_widest_period(periods)
+        widest_item = period_items[widest_period][0]
+        w_meta = widest_item.meta
+
+        lanes_by_segment: dict[tuple[date, date], Any] = {}
+        for segment in segments:
+            vf, vt = segment
+            covering = covering_source_periods(segment, periods)
+            cover_desc = ", ".join(
+                f"{format_ra_date(p[0])}-{format_ra_date(p[1])}" for p in covering
+            )
+            lane, action = create_lane_from_update(
+                self.ra,
+                key=key,
+                carrier=w_meta.get("carrier") or "",
+                service_c=w_meta.get("service_c") or "",
+                origin_country=w_meta.get("origin_country") or "",
+                dest_country=w_meta.get("dest_country") or "",
+                origin_code=w_meta.get("origin_code") or "",
+                dest_code=w_meta.get("dest_code") or "",
+                valid_from=vf,
+                valid_to=vt,
+            )
+            lanes_by_segment[segment] = lane
+            detail = (
+                f"{action.detail} (crossing-period split; "
+                f"costs from {cover_desc or 'none'})"
+            )
+            self.stats.changes.append(
+                ChangeRow(
+                    sheet=sheet_name,
+                    update_row_index=widest_item.idx,
+                    key=key,
+                    lane_no=action.lane_no,
+                    ra_row=action.ra_row,
+                    rate_col="(lane add)",
+                    cost_header=detail,
+                    punit_col=0,
+                    old_value=None,
+                    new_value=f"{format_ra_date(vf)}-{format_ra_date(vt)}",
+                    status="create_lane_split",
+                )
+            )
+
+            for source_period in covering:
+                for item in period_items[source_period]:
+                    self._apply_rates_to_lane(
+                        sheet_name=sheet_name,
+                        idx=item.idx,
+                        key=key,
+                        row=item.row,
+                        lane=lane,
+                        rates=item.rates,
+                        # Keep original update validity so intersecting sources
+                        # on a shared segment use dual/red conflict rules.
+                        valid_from=source_period[0],
+                        valid_to=source_period[1],
+                        allow_seed_overwrite=True,
+                    )
+
+        logged_clamp: set[Any] = set()
+        for item in items:
+            if not item.earlier_clamped or item.idx in logged_clamp:
+                continue
+            period = (item.meta["valid_from"], item.meta["valid_to"])
+            target_lane = None
+            for segment, lane in lanes_by_segment.items():
+                if covering_source_periods(segment, [period]):
+                    target_lane = lane
+                    break
+            if target_lane is None:
+                continue
+            logged_clamp.add(item.idx)
+            agr_from = self.ra.agreement_valid_from
+            agr_to = self.ra.agreement_valid_to
+            note = item.clamp_note or agreement_clamp_note(
+                clamped_start=True, clamped_end=False
+            )
+            if note and "(applied while adding missing lane)" not in note:
+                note = f"{note} (applied while adding missing lane)"
+            self.stats.earlier_validity.append(
+                EarlierValidityRow(
+                    sheet=sheet_name,
+                    update_row_index=item.idx,
+                    key=key,
+                    lane_no=target_lane.lane_no,
+                    ra_row=target_lane.row,
+                    original_valid_from=(
+                        format_ra_date(item.original_from) if item.original_from else ""
+                    ),
+                    original_valid_to=(
+                        format_ra_date(item.original_to) if item.original_to else ""
+                    ),
+                    effective_valid_from=format_ra_date(period[0]),
+                    effective_valid_to=format_ra_date(period[1]),
+                    agreement_valid_from=format_ra_date(agr_from) if agr_from else "",
+                    agreement_valid_to=format_ra_date(agr_to) if agr_to else "",
+                    note=note or "",
+                )
+            )
+
     def _force_create_validity_remainders(
         self,
         sheet_name: str,
@@ -1452,7 +1913,7 @@ class UpdateApplier:
         """
         sample = items[0]
         meta = sample.meta
-        cands, _note = find_lanes_for_key(self.ra, key)
+        cands, resolve_note = find_lanes_for_key(self.ra, key)
         detail_ok: list[Any] = []
         for lane in cands:
             ok, _reason = validate_lane_details_excluding_validity(
@@ -1472,6 +1933,9 @@ class UpdateApplier:
             for lane in detail_ok
             if lane.valid_from is not None and lane.valid_to is not None
         ]
+        spot_sibling_cover = bool(
+            resolve_note and "SPOT sibling" in resolve_note and detail_ok
+        )
 
         # Prefer longest update row as cost seed for newly created remainders
         seed_item = max(
@@ -1529,6 +1993,29 @@ class UpdateApplier:
                         status=action.action,
                     )
                 )
+                if spot_sibling_cover:
+                    sib = detail_ok[0]
+                    self._issue(
+                        sheet=sheet_name,
+                        update_row_index=item.idx,
+                        key=key,
+                        rate_col="(lane add)",
+                        equipment=None,
+                        charge_type=None,
+                        new_value=f"{format_ra_date(vf)}-{format_ra_date(vt)}",
+                        lane_no=action.lane_no,
+                        ra_row=action.ra_row,
+                        reason=(
+                            f"SPOT↔contract: SPOT sibling lane #{sib.lane_no} covers "
+                            f"{format_ra_date(sib.valid_from) if sib.valid_from else '?'}-"
+                            f"{format_ra_date(sib.valid_to) if sib.valid_to else '?'}; "
+                            f"created separate contract lane #{action.lane_no} for "
+                            f"uncovered BASE validity {format_ra_date(vf)}-"
+                            f"{format_ra_date(vt)}. ETSBAF rows inside the SPOT window "
+                            f"slash-append onto the SPOT lane; rows on the new validity "
+                            f"update the new lane."
+                        ),
+                    )
 
                 before_written = set(self.written.keys())
                 self._apply_rates_to_lane(

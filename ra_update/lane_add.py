@@ -348,6 +348,58 @@ def periods_partially_overlap_without_nesting(
     return None
 
 
+def partition_periods_to_segments(
+    periods: list[tuple[date, date]],
+) -> list[tuple[date, date]]:
+    """
+    Split overlapping periods into abutting atomic day ranges.
+
+    Crossing example (updates 1/2/3):
+      01.10-31.10, 10.10-30.11, 09.09-30.09
+        → 09.09-30.09 | 01.10-09.10 | 10.10-31.10 | 01.11-30.11
+
+    Only ranges covered by at least one input period are kept.
+    """
+    if not periods:
+        return []
+
+    bounds: set[date] = set()
+    for start, end in periods:
+        bounds.add(start)
+        bounds.add(end + timedelta(days=1))
+
+    ordered = sorted(bounds)
+    segments: list[tuple[date, date]] = []
+    for i in range(len(ordered) - 1):
+        seg_from = ordered[i]
+        seg_to = ordered[i + 1] - timedelta(days=1)
+        if seg_from > seg_to:
+            continue
+        if any(start <= seg_from and seg_to <= end for start, end in periods):
+            segments.append((seg_from, seg_to))
+    return segments
+
+
+def covering_source_periods(
+    segment: tuple[date, date],
+    periods: list[tuple[date, date]],
+) -> list[tuple[date, date]]:
+    """
+    Source periods that fully contain ``segment``, ordered by start then end.
+
+    Used so exclusive segments get one update, and shared segments get every
+    covering update (1 then 2 on an overlap → conflict/red when rates differ).
+    """
+    seg_from, seg_to = segment
+    covered = [
+        period
+        for period in periods
+        if period[0] <= seg_from and seg_to <= period[1]
+    ]
+    covered.sort(key=lambda p: (p[0], p[1]))
+    return covered
+
+
 def currency_for_rate(row: pd.Series, rate_col: str) -> str | None:
     """Companion *_CURRENCY for a *_RATE column, when present."""
     if rate_col.upper().endswith("_RATE"):

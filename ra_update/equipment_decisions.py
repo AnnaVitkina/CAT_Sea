@@ -439,22 +439,31 @@ def ensure_weight_fee_only(
     """
     from .charge_rules import DFT_WEIGHT_RATE_BY
 
-    existing = [
-        c
-        for c in ra.cost_columns
-        if c.fee_name == fee_name and c.equipment is None
-    ]
-    if not existing:
-        existing = [c for c in ra.cost_columns if c.header == fee_name]
-    if not existing and legacy_equipment:
-        leg = legacy_equipment.upper()
+    if fee_name == "Suez Canal Charge" or (
+        legacy_equipment and str(legacy_equipment).upper() == "SCANAL"
+    ):
+        from .cost_map import match_suez_canal_weight_columns
+
+        suez = match_suez_canal_weight_columns(ra.cost_columns)
+        if suez:
+            return suez[0], None
+    else:
         existing = [
             c
             for c in ra.cost_columns
-            if c.fee_name == fee_name and (c.equipment or "").upper() == leg
+            if c.fee_name == fee_name and c.equipment is None
         ]
-    if existing:
-        return existing[0], None
+        if not existing:
+            existing = [c for c in ra.cost_columns if c.header == fee_name]
+        if not existing and legacy_equipment:
+            leg = legacy_equipment.upper()
+            existing = [
+                c
+                for c in ra.cost_columns
+                if c.fee_name == fee_name and (c.equipment or "").upper() == leg
+            ]
+        if existing:
+            return existing[0], None
 
     template = next(
         (c for c in ra.cost_columns if c.fee_name == fee_name),
