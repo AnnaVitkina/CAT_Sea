@@ -9,7 +9,7 @@ from openpyxl.styles import PatternFill
 
 from .charge_rules import service_out_of_scope_reason
 from .config import CHANGED_FILL_HEX, DUAL_CONTAINER_FILL_HEX
-from .cost_map import find_cost_columns
+from .cost_map import find_cost_columns, is_suez_canal_weight_column
 from .dates import (
     agreement_clamp_note,
     clamp_update_to_agreement,
@@ -1365,38 +1365,40 @@ class UpdateApplier:
                         )
 
                     # MIN -> Flat when Flat is labeled MIN (BASE_STAT_FRK, RoRo Fee, ...)
-                    min_val = r.get("min_value")
-                    min_target = cost.min_col
-                    if min_val is not None and min_target is not None:
-                        self._write_cell(
-                            sheet_name=sheet_name,
-                            idx=idx,
-                            key=key,
-                            lane=write_lane,
-                            rate_col=r.get("min_col") or f"{r['rate_col']}[MIN]",
-                            cost_header=f"{cost.header} [Flat/MIN]",
-                            value_col=min_target,
-                            new_value=min_val,
-                            equipment=r.get("equipment"),
-                            valid_from=meta.get("valid_from"),
-                            valid_to=meta.get("valid_to"),
-                        )
-                    elif min_val is not None and min_target is None:
-                        self._issue(
-                            sheet=sheet_name,
-                            update_row_index=idx,
-                            key=key,
-                            rate_col=r.get("min_col"),
-                            equipment=r["equipment"],
-                            charge_type=r["charge_type"],
-                            new_value=min_val,
-                            lane_no=write_lane.lane_no,
-                            ra_row=write_lane.row,
-                            reason=(
-                                f"Update has MIN={min_val} but RA cost {cost.header!r} "
-                                "has no Flat/MIN column"
-                            ),
-                        )
+                    # Suez Canal Charge / (SCANAL): never write or require MIN.
+                    if not is_suez_canal_weight_column(cost):
+                        min_val = r.get("min_value")
+                        min_target = cost.min_col
+                        if min_val is not None and min_target is not None:
+                            self._write_cell(
+                                sheet_name=sheet_name,
+                                idx=idx,
+                                key=key,
+                                lane=write_lane,
+                                rate_col=r.get("min_col") or f"{r['rate_col']}[MIN]",
+                                cost_header=f"{cost.header} [Flat/MIN]",
+                                value_col=min_target,
+                                new_value=min_val,
+                                equipment=r.get("equipment"),
+                                valid_from=meta.get("valid_from"),
+                                valid_to=meta.get("valid_to"),
+                            )
+                        elif min_val is not None and min_target is None:
+                            self._issue(
+                                sheet=sheet_name,
+                                update_row_index=idx,
+                                key=key,
+                                rate_col=r.get("min_col"),
+                                equipment=r["equipment"],
+                                charge_type=r["charge_type"],
+                                new_value=min_val,
+                                lane_no=write_lane.lane_no,
+                                ra_row=write_lane.row,
+                                reason=(
+                                    f"Update has MIN={min_val} but RA cost {cost.header!r} "
+                                    "has no Flat/MIN column"
+                                ),
+                            )
 
         # Drop period-cost leftovers that do not overlap the lane (split/copy / prior runs)
         cleaned_rows: set[int] = set()
@@ -2178,40 +2180,42 @@ class UpdateApplier:
                         reason=f"No rate column (p/unit or Flat) for {cost.header!r}",
                     )
 
-                min_val = r.get("min_value")
-                min_target = cost.min_col
-                if min_val is not None and min_target is not None:
-                    self._write_cell(
-                        sheet_name=sheet_name,
-                        idx=idx,
-                        key=key,
-                        lane=lane,
-                        rate_col=r.get("min_col") or f"{r['rate_col']}[MIN]",
-                        cost_header=f"{cost.header} [Flat/MIN]",
-                        value_col=min_target,
-                        new_value=min_val,
-                        equipment=r.get("equipment"),
-                        allow_seed_overwrite=allow_seed_overwrite,
-                        mark_as_seed=not allow_seed_overwrite,
-                        valid_from=valid_from,
-                        valid_to=valid_to,
-                    )
-                elif min_val is not None and min_target is None:
-                    self._issue(
-                        sheet=sheet_name,
-                        update_row_index=idx,
-                        key=key,
-                        rate_col=r.get("min_col"),
-                        equipment=r["equipment"],
-                        charge_type=r["charge_type"],
-                        new_value=min_val,
-                        lane_no=lane.lane_no,
-                        ra_row=lane.row,
-                        reason=(
-                            f"Update has MIN={min_val} but RA cost {cost.header!r} "
-                            "has no Flat/MIN column"
-                        ),
-                    )
+                # Suez Canal Charge / (SCANAL): never write or require MIN.
+                if not is_suez_canal_weight_column(cost):
+                    min_val = r.get("min_value")
+                    min_target = cost.min_col
+                    if min_val is not None and min_target is not None:
+                        self._write_cell(
+                            sheet_name=sheet_name,
+                            idx=idx,
+                            key=key,
+                            lane=lane,
+                            rate_col=r.get("min_col") or f"{r['rate_col']}[MIN]",
+                            cost_header=f"{cost.header} [Flat/MIN]",
+                            value_col=min_target,
+                            new_value=min_val,
+                            equipment=r.get("equipment"),
+                            allow_seed_overwrite=allow_seed_overwrite,
+                            mark_as_seed=not allow_seed_overwrite,
+                            valid_from=valid_from,
+                            valid_to=valid_to,
+                        )
+                    elif min_val is not None and min_target is None:
+                        self._issue(
+                            sheet=sheet_name,
+                            update_row_index=idx,
+                            key=key,
+                            rate_col=r.get("min_col"),
+                            equipment=r["equipment"],
+                            charge_type=r["charge_type"],
+                            new_value=min_val,
+                            lane_no=lane.lane_no,
+                            ra_row=lane.row,
+                            reason=(
+                                f"Update has MIN={min_val} but RA cost {cost.header!r} "
+                                "has no Flat/MIN column"
+                            ),
+                        )
 
     def _remember_write(
         self,
